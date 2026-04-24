@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, computed } from 'vue'
+import { onMounted, onUnmounted, ref, computed, nextTick } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import OrderPanel from './OrderPanel.vue'
 import GameInfo from './GameInfo.vue'
@@ -11,13 +11,15 @@ const emit = defineEmits<{
 
 const gameStore = useGameStore()
 const canvasContainer = ref<HTMLElement | null>(null)
-const gameCanvas = ref<HTMLCanvasElement | null>(null)
 const cargoContainer = ref<HTMLElement | null>(null)
-const draggedElement = ref<HTMLElement | null>(null)
-const dragOffset = ref({ x: 0, y: 0 })
+
 const isDragging = ref(false)
 const currentDraggedCargo = ref<Cargo | null>(null)
-const animationFrameId = ref<number | null>(null)
+const originalElement = ref<HTMLElement | null>(null)
+const dragClone = ref<HTMLElement | null>(null)
+const dragOffset = ref({ x: 0, y: 0 })
+const hoveredShipId = ref<string | null>(null)
+
 const gameInterval = ref<number | null>(null)
 const orderInterval = ref<number | null>(null)
 
@@ -54,16 +56,80 @@ const stopGameLoop = () => {
     clearInterval(orderInterval.value)
     orderInterval.value = null
   }
-  if (animationFrameId.value) {
-    cancelAnimationFrame(animationFrameId.value)
-    animationFrameId.value = null
-  }
 }
 
 const handleBackToStart = () => {
   stopGameLoop()
+  cleanupDrag()
   gameStore.setGameState('start')
   emit('back-to-start')
+}
+
+const createDragClone = (element: HTMLElement, cargo: Cargo, e: MouseEvent): HTMLElement => {
+  const clone = element.cloneNode(true) as HTMLElement
+  
+  const rect = element.getBoundingClientRect()
+  
+  clone.style.position = 'fixed'
+  clone.style.left = `${rect.left}px`
+  clone.style.top = `${rect.top}px`
+  clone.style.width = `${rect.width}px`
+  clone.style.height = `${rect.height}px`
+  clone.style.zIndex = '9999'
+  clone.style.pointerEvents = 'none'
+  clone.style.opacity = '0.9'
+  clone.style.transform = 'scale(1.1)'
+  clone.style.boxShadow = '0 8px 25px rgba(0, 0, 0, 0.4)'
+  clone.style.border = '3px solid #f39c12'
+  clone.style.transition = 'none'
+  clone.style.margin = '0'
+  clone.style.gridRow = ''
+  clone.style.gridColumn = ''
+  
+  clone.id = `drag-clone-${Date.now()}`
+  clone.classList.add('drag-clone')
+  
+  document.body.appendChild(clone)
+  
+  return clone
+}
+
+const getShipDropZones = () => {
+  return document.querySelectorAll<HTMLElement>('[data-ship-id].ship-drop-zone')
+}
+
+const findShipAtPosition = (x: number, y: number): string | null => {
+  const zones = getShipDropZones()
+  
+  for (const zone of zones) {
+    const rect = zone.getBoundingClientRect()
+    
+    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+      return zone.getAttribute('data-ship-id')
+    }
+  }
+  
+  return null
+}
+
+const updateShipHighlight = (x: number, y: number) => {
+  const zones = getShipDropZones()
+  let foundShipId: string | null = null
+  
+  for (const zone of zones) {
+    const rect = zone.getBoundingClientRect()
+    const shipId = zone.getAttribute('data-ship-id')
+    const hasOrder = gameStore.orders.some(o => o.shipId === shipId && !o.completed && !o.failed)
+    
+    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom && hasOrder) {
+      zone.classList.add('drop-highlight')
+      foundShipId = shipId
+    } else {
+      zone.classList.remove('drop-highlight')
+    }
+  }
+  
+  hoveredShipId.value = foundShipId
 }
 
 const handleMouseDown = (e: MouseEvent, cargo: Cargo) => {
@@ -76,7 +142,7 @@ const handleMouseDown = (e: MouseEvent, cargo: Cargo) => {
   if (!element) return
 
   currentDraggedCargo.value = cargo
-  draggedElement.value = element
+  originalElement.value = element
   isDragging.value = true
 
   const rect = element.getBoundingClientRect()
@@ -85,54 +151,106 @@ const handleMouseDown = (e: MouseEvent, cargo: Cargo) => {
     y: e.clientY - rect.top
   }
 
-  element.style.position = 'fixed'
-  element.style.zIndex = '1000'
-  element.style.pointerEvents = 'none'
-  element.style.opacity = '0.8'
-  element.style.transform = 'scale(1.1)'
+  dragClone.value = createDragClone(element, cargo, e)
+  element.style.opacity = '0.3'
+  element.style.transform = 'scale(0.95)'
 
   document.addEventListener('mousemove', handleMouseMove)
   document.addEventListener('mouseup', handleMouseUp)
 }
 
 const handleMouseMove = (e: MouseEvent) => {
-  if (!isDragging.value || !draggedElement.value) return
+  if (!isDragging.value || !dragClone.value) return
 
   const x = e.clientX - dragOffset.value.x
   const y = e.clientY - dragOffset.value.y
 
-  draggedElement.value.style.left = `${x}px`
-  draggedElement.value.style.top = `${y}px`
+  dragClone.value.style.left = `${x}px`
+  dragClone.value.style.top = `${y}px`
+  
+  updateShipHighlight(e.clientX, e.clientY)
 }
 
 const handleMouseUp = (e: MouseEvent) => {
-  if (!isDragging.value || !draggedElement.value || !currentDraggedCargo.value) {
+  if (!isDragging.value || !currentDraggedCargo.value) {
     cleanupDrag()
     return
   }
 
-  const elements = document.elementsFromPoint(e.clientX, e.clientY)
+  const shipId = findShipAtPosition(e.clientX, e.clientY)
   let delivered = false
-
-  for (const element of elements) {
-    const shipId = element.getAttribute('data-ship-id')
-    if (shipId) {
+  
+  if (shipId) {
+    const order = gameStore.orders.find(
+      o => o.shipId === shipId && !o.completed && !o.failed
+    )
+    
+    if (order) {
       delivered = gameStore.checkDelivery(shipId, currentDraggedCargo.value)
+      
       if (delivered) {
         showDeliveryEffect(e.clientX, e.clientY, true)
-        break
+        
+        if (dragClone.value) {
+          animateCloneToShip(dragClone.value, shipId)
+        }
       } else {
         showDeliveryEffect(e.clientX, e.clientY, false)
-        break
       }
     }
   }
 
   if (!delivered) {
-    resetCargoPosition()
+    cleanupDrag()
+  } else {
+    removeCloneAfterAnimation()
   }
+  
+  clearAllHighlights()
+}
 
-  cleanupDrag()
+const animateCloneToShip = (clone: HTMLElement, shipId: string) => {
+  const shipZone = document.querySelector(`[data-ship-id="${shipId}"]`)
+  if (!shipZone) return
+  
+  const shipRect = shipZone.getBoundingClientRect()
+  const cloneRect = clone.getBoundingClientRect()
+  
+  const targetX = shipRect.left + shipRect.width / 2 - cloneRect.width / 2
+  const targetY = shipRect.top + shipRect.height / 2 - cloneRect.height / 2
+  
+  clone.style.transition = 'all 0.3s ease-out'
+  clone.style.left = `${targetX}px`
+  clone.style.top = `${targetY}px`
+  clone.style.opacity = '0'
+  clone.style.transform = 'scale(0.5)'
+}
+
+const removeCloneAfterAnimation = () => {
+  setTimeout(() => {
+    if (dragClone.value && dragClone.value.parentNode) {
+      dragClone.value.remove()
+    }
+    dragClone.value = null
+    
+    if (originalElement.value) {
+      originalElement.value.style.opacity = '1'
+      originalElement.value.style.transform = ''
+    }
+    originalElement.value = null
+    
+    isDragging.value = false
+    currentDraggedCargo.value = null
+    hoveredShipId.value = null
+  }, 350)
+}
+
+const clearAllHighlights = () => {
+  const zones = getShipDropZones()
+  for (const zone of zones) {
+    zone.classList.remove('drop-highlight')
+  }
+  hoveredShipId.value = null
 }
 
 const showDeliveryEffect = (x: number, y: number, success: boolean) => {
@@ -148,35 +266,26 @@ const showDeliveryEffect = (x: number, y: number, success: boolean) => {
   }, 1000)
 }
 
-const resetCargoPosition = () => {
-  if (draggedElement.value) {
-    draggedElement.value.style.position = 'relative'
-    draggedElement.value.style.left = ''
-    draggedElement.value.style.top = ''
-    draggedElement.value.style.zIndex = ''
-    draggedElement.value.style.pointerEvents = ''
-    draggedElement.value.style.opacity = '1'
-    draggedElement.value.style.transform = ''
-  }
-}
-
 const cleanupDrag = () => {
   document.removeEventListener('mousemove', handleMouseMove)
   document.removeEventListener('mouseup', handleMouseUp)
 
-  if (draggedElement.value) {
-    draggedElement.value.style.position = 'relative'
-    draggedElement.value.style.left = ''
-    draggedElement.value.style.top = ''
-    draggedElement.value.style.zIndex = ''
-    draggedElement.value.style.pointerEvents = ''
-    draggedElement.value.style.opacity = '1'
-    draggedElement.value.style.transform = ''
+  if (dragClone.value && dragClone.value.parentNode) {
+    dragClone.value.remove()
   }
+  dragClone.value = null
+  
+  if (originalElement.value) {
+    originalElement.value.style.opacity = '1'
+    originalElement.value.style.transform = ''
+  }
+  originalElement.value = null
 
   isDragging.value = false
   currentDraggedCargo.value = null
-  draggedElement.value = null
+  hoveredShipId.value = null
+  
+  clearAllHighlights()
 }
 
 const getCargoPosition = (index: number) => {
@@ -187,17 +296,20 @@ const getCargoPosition = (index: number) => {
 }
 
 onMounted(() => {
-  startGame()
+  nextTick(() => {
+    startGame()
+  })
 
   const style = document.createElement('style')
   style.textContent = `
     .delivery-effect {
       position: fixed;
-      font-size: 24px;
+      font-size: 28px;
       font-weight: bold;
       pointer-events: none;
       animation: floatUp 1s ease-out forwards;
-      z-index: 9999;
+      z-index: 10000;
+      text-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
     }
     .delivery-effect.success {
       color: #2ecc71;
@@ -208,12 +320,38 @@ onMounted(() => {
     @keyframes floatUp {
       0% {
         opacity: 1;
-        transform: translateY(0);
+        transform: translateY(0) scale(1);
+      }
+      50% {
+        transform: translateY(-25px) scale(1.2);
       }
       100% {
         opacity: 0;
-        transform: translateY(-50px);
+        transform: translateY(-60px) scale(1);
       }
+    }
+    
+    .drag-clone {
+      user-select: none;
+    }
+    
+    .ship-drop-zone.drop-highlight {
+      background: rgba(46, 204, 113, 0.3) !important;
+      box-shadow: 0 0 20px 5px rgba(46, 204, 113, 0.5) !important;
+      transform: scale(1.05);
+      border: 3px dashed #2ecc71 !important;
+    }
+    
+    .ship-drop-zone.drop-highlight .ship {
+      transform: scale(1.1) !important;
+    }
+    
+    .cargo-item {
+      user-select: none;
+    }
+    
+    .cargo-item:active {
+      cursor: grabbing !important;
     }
   `
   document.head.appendChild(style)
@@ -257,7 +395,10 @@ onUnmounted(() => {
                   :key="ship.id"
                   :data-ship-id="ship.id"
                   class="ship-drop-zone"
-                  :class="{ 'has-order': gameStore.orders.some(o => o.shipId === ship.id && !o.completed && !o.failed) }"
+                  :class="{ 
+                    'has-order': gameStore.orders.some(o => o.shipId === ship.id && !o.completed && !o.failed),
+                    'is-hovered': hoveredShipId === ship.id
+                  }"
                 >
                   <div class="ship" :style="{ backgroundColor: ship.color }">
                     <div class="ship-body">
@@ -277,6 +418,9 @@ onUnmounted(() => {
                   v-for="(cargo, index) in gameStore.cargos"
                   :key="cargo.id"
                   class="cargo-item"
+                  :class="{
+                    'dragging': currentDraggedCargo?.id === cargo.id
+                  }"
                   :style="{
                     backgroundColor: cargo.color,
                     gridRow: getCargoPosition(index).row + 1,
@@ -423,14 +567,20 @@ onUnmounted(() => {
 }
 
 .ship-drop-zone {
-  padding: 10px;
-  border-radius: 10px;
+  padding: 15px;
+  border-radius: 15px;
   transition: all 0.3s ease;
   position: relative;
+  border: 3px solid transparent;
+  cursor: pointer;
 }
 
 .ship-drop-zone.has-order {
   animation: pulse 1.5s ease-in-out infinite;
+}
+
+.ship-drop-zone.is-hovered {
+  background: rgba(46, 204, 113, 0.2);
 }
 
 @keyframes pulse {
@@ -446,7 +596,7 @@ onUnmounted(() => {
   flex-direction: column;
   align-items: center;
   cursor: pointer;
-  transition: transform 0.3s ease;
+  transition: all 0.3s ease;
 }
 
 .ship:hover {
@@ -552,12 +702,19 @@ onUnmounted(() => {
 }
 
 .cargo-item:hover {
-  transform: scale(1.05);
-  box-shadow: 0 6px 15px rgba(0, 0, 0, 0.3);
+  transform: scale(1.08);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  border-color: rgba(255, 255, 255, 0.5);
 }
 
 .cargo-item:active {
   cursor: grabbing;
+  transform: scale(0.95);
+}
+
+.cargo-item.dragging {
+  opacity: 0.3;
+  transform: scale(0.95);
 }
 
 .cargo-label {
@@ -566,6 +723,7 @@ onUnmounted(() => {
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
   text-align: center;
   font-weight: bold;
+  pointer-events: none;
 }
 
 .game-over-modal {
