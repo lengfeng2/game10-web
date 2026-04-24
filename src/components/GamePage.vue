@@ -66,11 +66,14 @@ const handleBackToStart = () => {
   emit('back-to-start')
 }
 
-const handleMouseDown = (e: MouseEvent, cargo: Cargo, element: HTMLElement) => {
+const handleMouseDown = (e: MouseEvent, cargo: Cargo) => {
   if (gameStore.gameState !== 'playing') return
 
   e.preventDefault()
   e.stopPropagation()
+
+  const element = e.currentTarget as HTMLElement
+  if (!element) return
 
   currentDraggedCargo.value = cargo
   draggedElement.value = element
@@ -279,7 +282,7 @@ onUnmounted(() => {
                     gridRow: getCargoPosition(index).row + 1,
                     gridColumn: getCargoPosition(index).col + 1
                   }"
-                  @mousedown="(e) => handleMouseDown(e, cargo, $event.target as HTMLElement)"
+                  @mousedown="(e) => handleMouseDown(e, cargo)"
                 >
                   <div class="cargo-label">{{ cargo.name }}</div>
                 </div>
